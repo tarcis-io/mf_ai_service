@@ -1,0 +1,48 @@
+# Runs `make check` (lint + type-check + the cloud-free test suite with its 100%
+# coverage gate) on every push to main and every pull request — the fast gate on
+# each GitHub update. The Firestore-emulator integration tests are NOT run here
+# (they need the emulator); Cloud Build runs those (see cloudbuild.yaml / the
+# README's "Continuous integration" section).
+
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Read-only token is all `make check` needs.
+permissions:
+  contents: read
+
+# A newer push to the same ref supersedes an in-flight run.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # The versions pyproject declares support for.
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # `make install` = pip install -e ".[dev]"; it clones the git-pinned
+      # mf_ai_engine, so the runner needs network + git (ubuntu-latest has both).
+      - name: Install (editable, with dev extras + the pinned engine)
+        run: make install
+      - name: Lint, type-check, and test
+        run: make check
+      # Runs the pipeline over the real mf_ai_engine (the default suite fakes it), so
+      # an engine-pin bump that changed the processor API fails here. Needs no extra
+      # setup — make install already pulled the pinned engine. Kept a separate step so
+      # a failure reads as "engine drift", not a normal check failure.
+      - name: Engine contract test (pipeline over the real mf_ai_engine)
+        run: make test-contract

@@ -1,0 +1,83 @@
+# Cloud Build CI/CD for mf_ai_service: run every check, then deploy on green.
+#
+# The one check local `make check` can't run is the Firestore-emulator integration
+# suite (tests/test_firestore_integration.py) — the only one that exercises real
+# transaction isolation, so a dropped `@self._transactional` (still green against the
+# fake-backed suite) fails here. Steps run in order and stop at the first failure, so
+# the final Cloud Run deploy is reached only once every check passes — a red build
+# never ships. See DEPLOYMENT.md to run it on demand or wire up a trigger.
+#
+# The three check steps use the full `python:3.12` image (not -slim): it already ships
+# git (for the git-pinned mf_ai_engine dependency), make, curl and gnupg, so only the
+# emulator step installs more. The deploy step uses the Cloud SDK image, for `gcloud`.
+
+steps:
+  # Install into a venv under /workspace — the only directory that survives to later
+  # steps (each runs in a fresh container).
+  - id: install
+    name: python:3.12
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        python -m venv /workspace/.venv
+        make install PYTHON=/workspace/.venv/bin/python
+
+  # `make check` (lint, type-check, cloud-free suite + 100% coverage gate) — the same
+  # as local, ordered before the slower emulator step for fast feedback.
+  - id: check
+    name: python:3.12
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        make check PYTHON=/workspace/.venv/bin/python
+
+  # The python image ships no gcloud/emulator/JRE, so install them (plus lsof, used by
+  # the make target's teardown) before `make test-integration`.
+  - id: integration
+    name: python:3.12
+    entrypoint: bash
+    env:
+      - CLOUDSDK_CORE_DISABLE_PROMPTS=1
+      - CLOUDSDK_CORE_PROJECT=demo-mf-ai-service
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
+          | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
+        echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
+          > /etc/apt/sources.list.d/google-cloud-sdk.list
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          default-jre-headless lsof \
+          google-cloud-cli google-cloud-cli-firestore-emulator
+        make test-integration PYTHON=/workspace/.venv/bin/python
+
+  # Source-based deploy: no Dockerfile, so `--source` runs buildpacks (the Procfile)
+  # server-side. `--quiet` is non-interactive and leaves the service private (no public
+  # invoker — see SECURITY.md). Needs run.admin +
+  # iam.serviceAccountUser on the build's service account and the Cloud Run / Cloud
+  # Build / Artifact Registry APIs enabled.
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - mf-ai-service
+      - --source=.
+      - --region=us-central1
+      - --quiet
+
+# Generous cap: the apt install, the git-pinned engine install, and the deploy's
+# source build dominate; the tests themselves are quick.
+timeout: 2400s
+
+options:
+  # Cloud Logging only — no logs bucket required, and works under a custom service
+  # account without extra storage setup.
+  logging: CLOUD_LOGGING_ONLY
